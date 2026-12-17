@@ -10650,6 +10650,217 @@ def historia_integral_v12():
 # ============================================================
 # V13 - CONTROL DE TURNO, PRESENCIA Y NOVEDADES
 # ============================================================
+# ============================================================
+# V16.252 - CONCILIACIÓN OPERATIVA DE OCUPACIÓN (solo lectura)
+# ============================================================
+def _doc_turno_v16252(serie):
+    return serie.fillna("").astype(str).str.upper().str.replace(
+        r"[^A-Z0-9]", "", regex=True
+    )
+
+
+def _leer_turno_v16252(db):
+    """Una única instantánea consistente; no crea ni modifica tablas."""
+    with db.connect() as conn:
+        with conn.begin():
+            conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            maestro = pd.read_sql(text("""
+                SELECT TRIM(CAST(numero_identificacion AS TEXT)) AS documento,
+                       nombres, apellidos, estado_caso, modalidad
+                FROM habitante_de_calle
+            """), conn)
+            permisos = pd.read_sql(text("""
+                SELECT id, TRIM(CAST(numero_identificacion AS TEXT)) AS documento,
+                       fecha_salida, hora_salida, fecha_regreso_estimada,
+                       hora_regreso_estimada, motivo, autoriza, observacion, usuario_registra
+                FROM permisos_usuarios
+                WHERE UPPER(TRIM(COALESCE(estado_permiso,''))) = 'ABIERTO'
+                ORDER BY fecha_regreso_estimada, hora_regreso_estimada, id
+            """), conn)
+            # En esta aplicación los permisos escriben hora local explícita;
+            # ingreso/reingreso y los demás movimientos usan el reloj UTC de BD.
+            movimientos = pd.read_sql(text("""
+                WITH base AS (
+                    SELECT REGEXP_REPLACE(UPPER(TRIM(CAST(numero_identificacion AS TEXT))),
+                                          '[^A-Z0-9]', '', 'g') AS documento_norm,
+                           UPPER(TRIM(COALESCE(tipo_movimiento,''))) AS tipo_movimiento,
+                           modalidad, observacion,
+                           CASE WHEN UPPER(TRIM(COALESCE(tipo_movimiento,'')))
+                                     IN ('SALIDA_PERMISO','REGRESO_PERMISO')
+                                THEN COALESCE(hora_movimiento, fecha_movimiento::timestamp)
+                                ELSE COALESCE(
+                                    (hora_movimiento AT TIME ZONE 'UTC') AT TIME ZONE 'America/Bogota',
+                                    fecha_movimiento::timestamp)
+                           END AS fecha_hora
+                    FROM movimientos_habitante
+                ), ordenados AS (
+                    SELECT *,
+                           DENSE_RANK() OVER (PARTITION BY documento_norm
+                               ORDER BY fecha_hora DESC NULLS LAST) AS orden,
+                           MAX(CASE WHEN tipo_movimiento IN ('INGRESO','REINGRESO')
+                                    THEN fecha_hora END)
+                               OVER (PARTITION BY documento_norm) AS ultimo_ingreso
+                    FROM base
+                    WHERE documento_norm <> ''
+                )
+                SELECT DISTINCT documento_norm, tipo_movimiento, modalidad,
+                                observacion, fecha_hora, ultimo_ingreso
+                FROM ordenados WHERE orden = 1
+            """), conn)
+            salidas = pd.read_sql(text("""
+                SELECT REGEXP_REPLACE(UPPER(TRIM(CAST(numero_identificacion AS TEXT))),
+                                      '[^A-Z0-9]', '', 'g') AS documento_norm,
+                       MAX(fecha_hora AT TIME ZONE 'America/Bogota') AS fecha_salida_vol
+                FROM salidas_voluntarias_albergue
+                GROUP BY 1
+            """), conn)
+    return maestro, permisos, movimientos, salidas
+
+
+def _conciliar_turno_v16252(maestro, permisos, movimientos, salidas, ahora=None):
+    """Partición excluyente por documento; ninguna inconsistencia se corrige sola."""
+    maestro = maestro.copy()
+    maestro["documento_norm"] = _doc_turno_v16252(maestro["documento"])
+    for col in ("estado_caso", "modalidad"):
+        maestro[col] = maestro[col].fillna("").astype(str).str.strip().str.upper()
+    permisos = permisos.copy()
+    permisos["documento_norm"] = _doc_turno_v16252(permisos["documento"])
+    maestros = {d: g for d, g in maestro.groupby("documento_norm") if d}
+    abiertos = {d: g for d, g in permisos.groupby("documento_norm") if d}
+    movs = {d: g for d, g in movimientos.groupby("documento_norm") if d}
+    sv = salidas.set_index("documento_norm")["fecha_salida_vol"].to_dict()
+    activos = maestro[maestro["estado_caso"].eq("ACTIVO")].copy()
+    # Nunca unir fichas sin documento entre sí. Las colisiones de documentos
+    # se muestran expresamente; no se presume que son la misma persona.
+    activos["_clave"] = [("doc:" + d) if d else ("sin_doc:" + str(i))
+                         for i, d in enumerate(activos["documento_norm"])]
+    cols = ["documento", "documento_norm", "nombres", "apellidos", "estado_caso",
+            "modalidad", "situacion", "motivo_revision", "ultimo_movimiento",
+            "fecha_ultimo_movimiento", "ultimo_ingreso", "salida_voluntaria",
+            "permisos_abiertos", "fichas_activas"]
+    filas = []
+    for _, grupo in activos.groupby("_clave", sort=False):
+        r = grupo.iloc[0].to_dict()
+        doc = r["documento_norm"]
+        sedes = set(grupo["modalidad"])
+        r["modalidad"] = (next(iter(sedes)) or "SIN MODALIDAD") if len(sedes) == 1 else "SEDE POR VERIFICAR"
+        if len(grupo) > 1:
+            # Mostrar los nombres de todas las fichas activas en conflicto.
+            r["documento"] = " / ".join(dict.fromkeys(grupo["documento"].fillna("").astype(str)))
+            r["nombres"] = " / ".join(dict.fromkeys(
+                (grupo["nombres"].fillna("").astype(str) + " " +
+                 grupo["apellidos"].fillna("").astype(str)).str.strip()))
+            r["apellidos"] = ""
+        p = abiertos.get(doc)
+        m = movs.get(doc)
+        n_perm = len(p) if p is not None else 0
+        tipos = sorted(set(m["tipo_movimiento"])) if m is not None else []
+        tipo = tipos[0] if len(tipos) == 1 else ""
+        fecha_mov = pd.to_datetime(m["fecha_hora"].iloc[0], errors="coerce") if m is not None else pd.NaT
+        ingreso = pd.to_datetime(m["ultimo_ingreso"].iloc[0], errors="coerce") if m is not None else pd.NaT
+        salida = pd.to_datetime(sv.get(doc), errors="coerce")
+        razones = []
+        if not doc:
+            razones.append("Ficha activa sin documento identificable")
+        elif len(maestros[doc]) > 1:
+            razones.append("Documento vinculado a varias fichas; validar identidad")
+        if r["modalidad"] not in ("URBANO", "GRANJA"):
+            razones.append("Modalidad de albergue sin confirmar")
+        if n_perm > 1:
+            razones.append(f"{n_perm} permisos abiertos para el mismo documento")
+        if pd.notna(salida) and (pd.isna(ingreso) or salida >= ingreso):
+            razones.append("Salida voluntaria sin ingreso/reingreso posterior registrado")
+        if len(tipos) > 1:
+            razones.append("Movimientos distintos con la misma última fecha/hora")
+        if m is not None and pd.isna(fecha_mov):
+            razones.append("Último movimiento sin fecha válida")
+        if tipo in ("EGRESO", "SUSPENSION", "EXPULSION", "FALLECIMIENTO",
+                    "SALIDA_VOLUNTARIA", "FUGA"):
+            razones.append("Activo con último movimiento de salida: " + tipo)
+        if tipo == "REACTIVACION_POST_MEDIDA":
+            razones.append("Reactivación administrativa posterior a medida; verificar presencia")
+        if tipo == "SALIDA_PERMISO" and not n_perm:
+            razones.append("Última salida de permiso sin permiso abierto ni regreso registrado")
+        if n_perm == 1:
+            salida_perm = pd.to_datetime(
+                str(p.iloc[0]["fecha_salida"]) + " " + str(p.iloc[0]["hora_salida"]),
+                errors="coerce")
+            if pd.isna(salida_perm):
+                razones.append("Permiso abierto sin fecha/hora de salida válida")
+            elif ahora is not None and salida_perm > pd.Timestamp(ahora):
+                razones.append("Permiso abierto con fecha/hora de salida futura")
+            elif tipo in ("INGRESO", "REINGRESO", "REGRESO_PERMISO") and pd.notna(fecha_mov) and fecha_mov > salida_perm:
+                razones.append("Permiso abierto anterior a un ingreso o regreso registrado")
+        # Mantener el criterio histórico de presencia por registro: una ficha
+        # activa sin permiso ni indicio de salida se presume presente, incluso
+        # si su historial fue migrado sin movimientos. No es pase de lista físico.
+        r.update(situacion="POR VERIFICAR" if razones else ("CON PERMISO" if n_perm else "PRESENTE"),
+                 motivo_revision="; ".join(razones),
+                 ultimo_movimiento=" / ".join(tipos) or "SIN MOVIMIENTO REGISTRADO",
+                 fecha_ultimo_movimiento=fecha_mov, ultimo_ingreso=ingreso,
+                 salida_voluntaria=salida, permisos_abiertos=n_perm, fichas_activas=len(grupo))
+        filas.append(r)
+    conciliado = pd.DataFrame(filas, columns=cols)
+
+    # Todos los registros de permisos permanecen disponibles en su pestaña,
+    # incluidos huérfanos o inconsistentes, pero no inflan los cupos por sede.
+    por_doc = {r["documento_norm"]: r for r in filas if r["documento_norm"]}
+    detalles = []
+    for _, p in permisos.iterrows():
+        d = p["documento_norm"]
+        candidatos = maestros.get(d)
+        activo = por_doc.get(d)
+        detalle = p.to_dict()
+        detalle.update(nombres=None, apellidos=None, modalidad=None, estado_caso=None,
+                       enlace_ambiguo=True, alerta_permiso="")
+        if candidatos is not None and len(candidatos) == 1:
+            persona = candidatos.iloc[0]
+            for col in ("nombres", "apellidos", "modalidad", "estado_caso"):
+                detalle[col] = persona[col]
+            detalle["enlace_ambiguo"] = False
+        if candidatos is None:
+            detalle["alerta_permiso"] = "Permiso sin ficha maestra"
+        elif len(candidatos) > 1:
+            detalle["alerta_permiso"] = "Documento con varias fichas; enlace ambiguo"
+        elif activo is None:
+            detalle["alerta_permiso"] = "Permiso abierto de persona no activa"
+        elif activo["situacion"] != "CON PERMISO":
+            detalle["alerta_permiso"] = activo["motivo_revision"]
+        regreso_estimado = pd.to_datetime(
+            str(p["fecha_regreso_estimada"]) + " " + str(p["hora_regreso_estimada"]),
+            errors="coerce")
+        if pd.isna(regreso_estimado):
+            detalle["alerta_permiso"] = "; ".join(filter(None, [
+                detalle["alerta_permiso"], "Regreso estimado sin fecha/hora válida"]))
+        detalles.append(detalle)
+    permisos_det = pd.DataFrame(detalles, columns=list(permisos.columns) +
+        ["nombres", "apellidos", "modalidad", "estado_caso", "enlace_ambiguo", "alerta_permiso"])
+    return conciliado, permisos_det
+
+
+def _resumen_turno_v16252(conciliado, capacidades):
+    modalidades = sorted({"URBANO", "GRANJA"} | set(conciliado["modalidad"]) |
+                         set(capacidades.get("modalidad", pd.Series(dtype=str))))
+    filas = []
+    for mod in modalidades:
+        grupo = conciliado[conciliado["modalidad"].eq(mod)]
+        conteos = grupo["situacion"].value_counts()
+        cap = capacidades.loc[capacidades["modalidad"].eq(mod), "capacidad"] if not capacidades.empty else pd.Series(dtype=float)
+        cap = cap.iloc[0] if len(cap) == 1 and pd.notna(cap.iloc[0]) and cap.iloc[0] > 0 else None
+        activos = len(grupo)
+        presentes = int(conteos.get("PRESENTE", 0))
+        permiso = int(conteos.get("CON PERMISO", 0))
+        revision = int(conteos.get("POR VERIFICAR", 0))
+        filas.append({"modalidad": mod, "capacidad": cap, "activos": activos,
+                      "presentes": presentes, "con_permiso": permiso,
+                      "por_verificar": revision,
+                      "diferencia": activos - presentes - permiso - revision,
+                      "cupos_disponibles": cap - activos if cap is not None else None,
+                      "ocupacion_%": round(activos / cap * 100, 1) if cap else None,
+                      "presencia_%": round(presentes / cap * 100, 1) if cap else None})
+    return pd.DataFrame(filas)
+
+
 def control_turno_v13():
 
     rol = str(st.session_state.get("rol_actual", "")).upper()
@@ -10658,226 +10869,41 @@ def control_turno_v13():
         return
 
     st.markdown("## 🕐 Turno y presencia")
-    st.caption(
-        "Estado operativo del albergue en tiempo real. "
-        f"Fecha operativa Colombia: {ahora_colombia().strftime('%d/%m/%Y')} · "
-        "Se considera presente a toda persona ACTIVA con modalidad que no tenga un permiso abierto."
-    )
+    st.caption("V16.252 · Control conciliado")
+    st.caption("Conciliación de personas activas, presencia según los registros y permisos abiertos. "
+               "No sustituye la verificación física del turno.")
+    if st.button("🔄 Actualizar ocupación", key="v16252_actualizar_turno"):
+        st.rerun()
 
     ahora = ahora_colombia().replace(tzinfo=None)
     responsable = st.session_state.get("usuario_actual", "sistema")
 
-    # --------------------------------------------------------
-    # Base activa
-    # --------------------------------------------------------
-    activos = pd.read_sql(
-        text("""
-            SELECT
-                TRIM(CAST(numero_identificacion AS TEXT)) AS documento,
-                nombres,
-                apellidos,
-                estado_caso,
-                modalidad
-            FROM habitante_de_calle
-            WHERE UPPER(TRIM(COALESCE(estado_caso,''))) = 'ACTIVO'
-              AND modalidad IS NOT NULL
-              AND TRIM(CAST(modalidad AS TEXT)) <> ''
-        """),
-        engine
-    )
-
-    # V16.33 - Normalizar modalidades para evitar diferencias por espacios/mayúsculas.
-    if not activos.empty:
-        activos["modalidad"] = (
-            activos["modalidad"]
-            .fillna("")
-            .astype(str)
-            .str.upper()
-            .str.strip()
-        )
-
-    # V16.78 - Base maestra completa para resolver permisos.
     try:
-        personas_maestro = pd.read_sql(
-            text("""
-                SELECT
-                    TRIM(CAST(numero_identificacion AS TEXT)) AS documento,
-                    nombres,
-                    apellidos,
-                    estado_caso,
-                    modalidad
-                FROM habitante_de_calle
-            """),
-            engine
-        )
+        maestro, permisos, movimientos, salidas = _leer_turno_v16252(engine)
+        activos, permisos_det = _conciliar_turno_v16252(maestro, permisos, movimientos, salidas, ahora)
     except Exception:
-        personas_maestro = pd.DataFrame(
-            columns=["documento", "nombres", "apellidos", "estado_caso", "modalidad"]
-        )
+        st.error("No se pudo verificar la ocupación con todas las fuentes. "
+                 "No se mostrarán cifras incompletas ni se registrará una entrega con datos no verificados. "
+                 "Intente actualizar o comuníquese con Coordinación.")
+        return
 
-    if not personas_maestro.empty:
-        personas_maestro["documento_norm"] = (
-            personas_maestro["documento"]
-            .fillna("")
-            .astype(str)
-            .str.upper()
-            .str.replace(r"[^A-Z0-9]", "", regex=True)
-        )
-        personas_maestro["modalidad"] = (
-            personas_maestro["modalidad"]
-            .fillna("")
-            .astype(str)
-            .str.upper()
-            .str.strip()
-        )
-
-    # --------------------------------------------------------
-    # Permisos abiertos
-    # --------------------------------------------------------
-    try:
-        permisos = pd.read_sql(
-            text("""
-                SELECT
-                    id,
-                    TRIM(CAST(numero_identificacion AS TEXT)) AS documento,
-                    fecha_salida,
-                    hora_salida,
-                    fecha_regreso_estimada,
-                    hora_regreso_estimada,
-                    motivo,
-                    autoriza,
-                    observacion,
-                    usuario_registra
-                FROM permisos_usuarios
-                WHERE UPPER(TRIM(COALESCE(estado_permiso,''))) = 'ABIERTO'
-                ORDER BY fecha_regreso_estimada, hora_regreso_estimada
-            """),
-            engine
-        )
-    except Exception:
-        permisos = pd.DataFrame()
-
-    docs_fuera = set()
-    if not permisos.empty:
-        docs_fuera = set(permisos["documento"].astype(str).str.strip())
-
-    # V16.116 - Presencia física con hora local Colombia.
-    # hora_movimiento es timestamp without time zone, pero los registros actuales
-    # se almacenan con reloj UTC. Por eso se interpreta explícitamente como UTC y
-    # se convierte a America/Bogota antes de compararlo con las salidas voluntarias.
-    # Para movimientos antiguos sin hora se conserva fecha_movimiento::timestamp.
-    try:
-        estado_salida_vol = pd.read_sql(
-            text("""
-                WITH ultima_salida AS (
-                    SELECT
-                        TRIM(CAST(numero_identificacion AS TEXT)) AS documento,
-                        MAX(fecha_hora AT TIME ZONE 'America/Bogota') AS fecha_salida_vol
-                    FROM salidas_voluntarias_albergue
-                    GROUP BY TRIM(CAST(numero_identificacion AS TEXT))
-                ),
-                ultimo_ingreso AS (
-                    SELECT
-                        TRIM(CAST(numero_identificacion AS TEXT)) AS documento,
-                        MAX(
-                            COALESCE(
-                                (hora_movimiento AT TIME ZONE 'UTC') AT TIME ZONE 'America/Bogota',
-                                fecha_movimiento::timestamp
-                            )
-                        ) AS fecha_ingreso
-                    FROM movimientos_habitante
-                    WHERE UPPER(TRIM(COALESCE(tipo_movimiento,''))) IN (
-                        'INGRESO', 'REINGRESO'
-                    )
-                    GROUP BY TRIM(CAST(numero_identificacion AS TEXT))
-                )
-                SELECT
-                    s.documento,
-                    s.fecha_salida_vol,
-                    i.fecha_ingreso
-                FROM ultima_salida s
-                LEFT JOIN ultimo_ingreso i
-                  ON i.documento=s.documento
-                WHERE
-                    i.fecha_ingreso IS NULL
-                    OR s.fecha_salida_vol > i.fecha_ingreso
-            """),
-            engine
-        )
-
-        if not estado_salida_vol.empty:
-            docs_salida_vol = set(
-                estado_salida_vol["documento"]
-                .astype(str)
-                .str.strip()
-            )
-            docs_fuera.update(docs_salida_vol)
-
-    except Exception:
-        pass
-
-    presentes = activos[
-        ~activos["documento"].astype(str).str.strip().isin(docs_fuera)
-    ].copy()
-
-    fuera = activos[
-        activos["documento"].astype(str).str.strip().isin(docs_fuera)
-    ].copy()
-
-    # Unir permisos con la BASE MAESTRA, no solo con activos.
-    permisos_det = pd.DataFrame()
-    if not permisos.empty:
-        permisos = permisos.copy()
-        permisos["documento_norm"] = (
-            permisos["documento"]
-            .fillna("")
-            .astype(str)
-            .str.upper()
-            .str.replace(r"[^A-Z0-9]", "", regex=True)
-        )
-
-        if not personas_maestro.empty:
-            maestro_merge = (
-                personas_maestro[
-                    ["documento_norm", "nombres", "apellidos", "modalidad", "estado_caso"]
-                ]
-                .drop_duplicates(subset=["documento_norm"], keep="first")
-            )
-            permisos_det = permisos.merge(
-                maestro_merge,
-                on="documento_norm",
-                how="left"
-            )
-        else:
-            permisos_det = permisos.copy()
-            permisos_det["nombres"] = None
-            permisos_det["apellidos"] = None
-            permisos_det["modalidad"] = None
-            permisos_det["estado_caso"] = None
-
-        permisos_det["regreso_estimado_dt"] = pd.to_datetime(
-            permisos_det["fecha_regreso_estimada"].astype(str)
-            + " "
-            + permisos_det["hora_regreso_estimada"].astype(str),
-            errors="coerce"
-        )
-
-        permisos_det["situacion"] = permisos_det[
-            "regreso_estimado_dt"
-        ].apply(
-            lambda x: (
-                "🔴 VENCIDO"
-                if pd.notna(x) and x.to_pydatetime() < ahora
-                else "🟢 EN TIEMPO"
-            )
-        )
-
-        vencidos = permisos_det[
-            permisos_det["situacion"] == "🔴 VENCIDO"
-        ].copy()
+    presentes = activos[activos["situacion"].eq("PRESENTE")].copy()
+    con_permiso = activos[activos["situacion"].eq("CON PERMISO")].copy()
+    por_verificar = activos[activos["situacion"].eq("POR VERIFICAR")].copy()
+    permisos_alerta = permisos_det[permisos_det["alerta_permiso"].ne("")].copy()
+    if not permisos_det.empty:
+        permisos_det["regreso_estimado_dt"] = (
+            permisos_det["fecha_regreso_estimada"].astype(str) + " " +
+            permisos_det["hora_regreso_estimada"].astype(str)
+        ).map(lambda x: pd.to_datetime(x, errors="coerce"))
+        permisos_det["situacion"] = permisos_det["regreso_estimado_dt"].apply(
+            lambda x: "⚪ SIN FECHA VÁLIDA" if pd.isna(x) else
+            ("🔴 VENCIDO" if x.to_pydatetime() < ahora else "🟢 EN TIEMPO"))
+        vencidos = permisos_det[permisos_det["situacion"].eq("🔴 VENCIDO")].copy()
     else:
-        vencidos = pd.DataFrame()
+        vencidos = permisos_det.copy()
 
+    st.caption(f"Corte: {ahora.strftime('%d/%m/%Y %H:%M:%S')} · Hora Colombia")
     # --------------------------------------------------------
     # Movimientos del día
     # --------------------------------------------------------
@@ -10981,217 +11007,85 @@ def control_turno_v13():
             errors="coerce"
         )
 
-    # --------------------------------------------------------
-    # KPIs
-    # --------------------------------------------------------
+    # V16.252 - Todas las cifras provienen de la misma partición.
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("🏠 Presentes", len(presentes))
-    k2.metric("🚪 Con permiso", len(permisos_det))
-    k3.metric("⚠️ Permisos vencidos", len(vencidos))
-    k4.metric("🔁 Reingresos hoy", reingresos_hoy)
-
-    k5, k6, k7, k8 = st.columns(4)
+    k1.metric("👥 Activos", len(activos))
+    k2.metric("🏠 Presentes según registro", len(presentes))
+    k3.metric("🚪 Personas con permiso", len(con_permiso))
+    k4.metric("⚠️ Por verificar", len(por_verificar))
+    k5, k6, k7, k8, k9 = st.columns(5)
     k5.metric("➕ Ingresos hoy", ingresos_hoy)
-    k6.metric("➡️ Salidas permiso hoy", salidas_permiso_hoy)
-    k7.metric("⬅️ Regresos hoy", regresos_permiso_hoy)
-    k8.metric("👥 Activos con modalidad", len(activos))
+    k6.metric("🔁 Reingresos hoy", reingresos_hoy)
+    k7.metric("➡️ Salidas permiso hoy", salidas_permiso_hoy)
+    k8.metric("⬅️ Regresos hoy", regresos_permiso_hoy)
+    k9.metric("🔴 Permisos vencidos (registros)", len(vencidos))
 
-    # --------------------------------------------------------
-    # V16.33 - Ocupación por modalidad
-    # La tabla se construye desde las modalidades ACTIVAS, no únicamente
-    # desde capacidades_modalidad. Así GRANJA aparece aunque su capacidad
-    # todavía no esté configurada.
-    # --------------------------------------------------------
     st.markdown("### 🏘️ Ocupación actual")
-    st.caption(
-        "Activos = personas que actualmente ocupan cupo. "
-        "Presentes = activos dentro del albergue. "
-        "Con permiso = activos temporalmente fuera con permiso ABIERTO."
-    )
-
-    activos_mod = (
-        activos.groupby("modalidad")
-        .size()
-        .reset_index(name="activos")
-        if not activos.empty
-        else pd.DataFrame(columns=["modalidad", "activos"])
-    )
-
-    presentes_mod = (
-        presentes.groupby("modalidad")
-        .size()
-        .reset_index(name="presentes")
-        if not presentes.empty
-        else pd.DataFrame(columns=["modalidad", "presentes"])
-    )
-
-    # Ausencias que NO son permisos abiertos (p. ej. salida voluntaria aún
-    # reflejada operativamente). Se separan para no confundirlas con permisos.
-    docs_permiso_abierto_norm = set()
-    if not permisos_det.empty:
-        docs_permiso_abierto_norm = set(
-            permisos_det["documento"]
-            .fillna("")
-            .astype(str)
-            .str.upper()
-            .str.replace(r"[^A-Z0-9]", "", regex=True)
-        )
-
-    fuera_otros = fuera.copy()
-    if not fuera_otros.empty:
-        fuera_otros["documento_norm"] = (
-            fuera_otros["documento"]
-            .fillna("")
-            .astype(str)
-            .str.upper()
-            .str.replace(r"[^A-Z0-9]", "", regex=True)
-        )
-        fuera_otros = fuera_otros[
-            ~fuera_otros["documento_norm"].isin(docs_permiso_abierto_norm)
-        ]
-
-    otras_ausencias_mod = (
-        fuera_otros.groupby("modalidad")
-        .size()
-        .reset_index(name="otras_ausencias")
-        if not fuera_otros.empty
-        else pd.DataFrame(columns=["modalidad", "otras_ausencias"])
-    )
-
-    # V16.78 - "Con permiso" debe contar EXCLUSIVAMENTE permisos ABIERTOS.
-    # Antes se usaba `fuera`, que también incluye salidas voluntarias y otras
-    # ausencias operativas; por eso el total podía mostrar, por ejemplo,
-    # 6 en URBANO aunque no existieran 6 permisos abiertos visibles.
-    permisos_mod = (
-        permisos_det[
-            permisos_det["modalidad"].fillna("").astype(str).str.strip() != ""
-        ]
-        .groupby("modalidad")
-        .size()
-        .reset_index(name="con_permiso")
-        if not permisos_det.empty
-        else pd.DataFrame(columns=["modalidad", "con_permiso"])
-    )
-
-    # Universo de modalidades: todo lo que exista en población activa
-    # más cualquier capacidad configurada.
-    modalidades_base = pd.DataFrame({
-        "modalidad": sorted(
-            set(activos_mod.get("modalidad", pd.Series(dtype=str)).dropna().astype(str))
-            | set(capacidades.get("modalidad", pd.Series(dtype=str)).dropna().astype(str))
-        )
-    })
-
-    ocupacion = (
-        modalidades_base
-        .merge(activos_mod, on="modalidad", how="left")
-        .merge(presentes_mod, on="modalidad", how="left")
-        .merge(permisos_mod, on="modalidad", how="left")
-        .merge(otras_ausencias_mod, on="modalidad", how="left")
-    )
-
-    if not capacidades.empty:
-        ocupacion = ocupacion.merge(
-            capacidades[["modalidad", "capacidad"]],
-            on="modalidad",
-            how="left"
-        )
+    ocupacion = _resumen_turno_v16252(activos, capacidades)
+    if not por_verificar.empty or not permisos_alerta.empty:
+        st.warning(f"Hay {len(por_verificar)} activo(s) por verificar y "
+                   f"{len(permisos_alerta)} registro(s) de permiso con alerta. "
+                   "Consulte la pestaña Por verificar para identificar cada caso antes de confirmar el turno.")
     else:
-        ocupacion["capacidad"] = pd.NA
+        st.success("Todos los activos están conciliados entre presentes y personas con permiso.")
+    st.caption("Activos = presentes + personas con permiso + por verificar. "
+               "Los cupos disponibles descuentan a todos los activos, incluidos quienes tienen permiso. "
+               "Los documentos repetidos se señalan sin fusionar registros.")
+    ocupacion_vista = ocupacion.drop(columns=["diferencia"]).rename(columns={
+        "modalidad":"Sede", "capacidad":"Capacidad", "activos":"Activos",
+        "presentes":"Presentes", "con_permiso":"Con permiso", "por_verificar":"Por verificar",
+        "cupos_disponibles":"Cupos disponibles", "ocupacion_%":"Ocupación %",
+        "presencia_%":"Presencia %"})
+    config_ocupacion = {
+        "Capacidad": st.column_config.NumberColumn(format="%d"),
+        "Cupos disponibles": st.column_config.NumberColumn(format="%d"),
+        "Ocupación %": st.column_config.NumberColumn(format="%.1f%%"),
+        "Presencia %": st.column_config.NumberColumn(format="%.1f%%"),
+    }
+    st.dataframe(ocupacion_vista, use_container_width=True, hide_index=True,
+                 column_config=config_ocupacion)
+    sin_capacidad = ocupacion.loc[ocupacion["capacidad"].isna() &
+                                    ocupacion["modalidad"].isin(["URBANO", "GRANJA"]), "modalidad"].tolist()
+    if sin_capacidad:
+        st.warning("Capacidad sin configurar o ambigua: " + ", ".join(sin_capacidad) +
+                   ". No se calcula disponibilidad ni porcentaje para esas sedes.")
 
-    for c in ["activos", "presentes", "con_permiso", "otras_ausencias"]:
-        ocupacion[c] = pd.to_numeric(
-            ocupacion[c], errors="coerce"
-        ).fillna(0).astype(int)
-
-    ocupacion["cupos_disponibles"] = pd.NA
-    ocupacion["ocupacion_%"] = pd.NA
-
-    mask_cap = (
-        pd.to_numeric(ocupacion["capacidad"], errors="coerce").notna()
-        & pd.to_numeric(ocupacion["capacidad"], errors="coerce").gt(0)
-    )
-
-    ocupacion.loc[mask_cap, "cupos_disponibles"] = (
-        pd.to_numeric(
-            ocupacion.loc[mask_cap, "capacidad"],
-            errors="coerce"
-        )
-        - ocupacion.loc[mask_cap, "presentes"]
-    )
-
-    ocupacion.loc[mask_cap, "ocupacion_%"] = (
-        ocupacion.loc[mask_cap, "presentes"]
-        / pd.to_numeric(
-            ocupacion.loc[mask_cap, "capacidad"],
-            errors="coerce"
-        )
-        * 100
-    ).round(1)
-
-    # Presentación institucional: no inventar capacidad si aún no existe.
-    ocupacion_vista = ocupacion[
-        [
-            "modalidad",
-            "capacidad",
-            "activos",
-            "presentes",
-            "con_permiso",
-            "cupos_disponibles",
-            "ocupacion_%"
-        ]
-    ].copy()
-
-    ocupacion_vista["capacidad"] = ocupacion_vista["capacidad"].apply(
-        lambda x: (
-            int(x)
-            if pd.notna(x)
-            else "Sin configurar"
-        )
-    )
-    ocupacion_vista["cupos_disponibles"] = ocupacion_vista["cupos_disponibles"].apply(
-        lambda x: (
-            int(x)
-            if pd.notna(x)
-            else "—"
-        )
-    )
-    ocupacion_vista["ocupacion_%"] = ocupacion_vista["ocupacion_%"].apply(
-        lambda x: (
-            f"{float(x):.1f}%"
-            if pd.notna(x)
-            else "—"
-        )
-    )
-
-    st.dataframe(
-        ocupacion_vista,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    modalidades_sin_capacidad = ocupacion.loc[
-        ~mask_cap, "modalidad"
-    ].astype(str).tolist()
-
-    if modalidades_sin_capacidad:
-        st.warning(
-            "Capacidad pendiente de configurar para: "
-            + ", ".join(modalidades_sin_capacidad)
-            + ". La población y la presencia sí se muestran; "
-              "solo quedan pendientes cupos disponibles y porcentaje de ocupación."
-        )
+    resumen_conciliacion = [
+        f"{r.modalidad}: {r.activos} activos = {r.presentes} presentes + "
+        f"{r.con_permiso} con permiso + {r.por_verificar} por verificar"
+        for r in ocupacion.itertuples(index=False)
+    ]
+    cols_revision = ["modalidad", "documento", "nombres", "apellidos",
+                     "motivo_revision", "ultimo_movimiento", "fecha_ultimo_movimiento",
+                     "ultimo_ingreso", "salida_voluntaria", "permisos_abiertos", "fichas_activas"]
 
     # --------------------------------------------------------
     # Tabs operativos
     # --------------------------------------------------------
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "🏠 Presentes",
         "🚪 Permisos",
         "📝 Novedades",
         "🤝 Entrega de turno",
-        "📲 Reporte WhatsApp"
+        "📲 Reporte WhatsApp",
+        f"⚠️ Por verificar ({len(por_verificar)})"
     ])
+
+    with tab6:
+        st.markdown("#### Personas activas por verificar")
+        if por_verificar.empty:
+            st.success("No hay activos pendientes de conciliación.")
+        else:
+            st.dataframe(por_verificar[cols_revision].sort_values(["modalidad", "nombres"]),
+                         use_container_width=True, hide_index=True)
+            st.caption("Valide cada caso con el equipo de turno. La app no cambia estados ni inventa regresos.")
+        st.markdown("#### Permisos abiertos con inconsistencias")
+        if permisos_alerta.empty:
+            st.success("No hay permisos abiertos con inconsistencias.")
+        else:
+            st.dataframe(permisos_alerta[["id", "documento", "nombres", "apellidos", "modalidad",
+                                         "estado_caso", "fecha_salida", "hora_salida", "alerta_permiso"]],
+                         use_container_width=True, hide_index=True)
 
     with tab1:
         st.markdown("#### Personas presentes")
@@ -11226,7 +11120,9 @@ def control_turno_v13():
             )
 
     with tab2:
-        st.markdown("#### Personas fuera con permiso")
+        st.markdown("#### Permisos abiertos")
+        st.caption(f"{len(con_permiso)} personas conciliadas con permiso · "
+                   f"{len(permisos_det)} registros abiertos en total.")
         st.caption(
             "Seleccione directamente una persona con permiso abierto "
             "para registrar su regreso."
@@ -11244,7 +11140,7 @@ def control_turno_v13():
             ).str.strip()
 
             permisos_sel["inconsistencia_maestro"] = (
-                permisos_sel["nombre_completo"].eq("")
+                permisos_sel["nombre_completo"].eq("") | permisos_sel["enlace_ambiguo"]
             )
 
             permisos_sel["etiqueta"] = permisos_sel.apply(
@@ -11252,7 +11148,7 @@ def control_turno_v13():
                     f"{(
                         r.get('nombre_completo','')
                         if not bool(r.get('inconsistencia_maestro'))
-                        else '⚠️ USUARIO SIN ENLACE EN BASE MAESTRA'
+                        else '⚠️ ENLACE DE USUARIO NO VERIFICADO'
                     )} · "
                     f"CC {r.get('documento','')} · "
                     f"{r.get('modalidad','') or ''} · "
@@ -11298,7 +11194,7 @@ def control_turno_v13():
                 elif bool(fila_regreso.get("inconsistencia_maestro", False)):
                     st.error(
                         "⛔ Este permiso no enlaza con la base maestra. "
-                        "Debe corregirse el documento antes de registrar el regreso."
+                        "Debe verificarse el documento y su identidad antes de registrar el regreso."
                     )
                 else:
                     doc_regreso = str(
@@ -11306,7 +11202,7 @@ def control_turno_v13():
                     ).strip()
 
                     with engine.begin() as conn:
-                        conn.execute(
+                        actualizado = conn.execute(
                             text("""
                                 UPDATE permisos_usuarios
                                 SET estado_permiso='CERRADO',
@@ -11324,6 +11220,10 @@ def control_turno_v13():
                                 "hora_regreso": ahora_colombia().time().replace(microsecond=0)
                             }
                         )
+
+                        if not actualizado.rowcount:
+                            st.warning("Este permiso ya fue cerrado por otro registro. Actualice el turno.")
+                            st.stop()
 
                         conn.execute(
                             text("""
@@ -11390,7 +11290,8 @@ def control_turno_v13():
                 "fecha_regreso_estimada",
                 "hora_regreso_estimada",
                 "situacion",
-                "motivo"
+                "motivo",
+                "alerta_permiso"
             ]
             cols_perm = [c for c in cols_perm if c in permisos_det.columns]
 
@@ -11555,6 +11456,13 @@ def control_turno_v13():
 
     with tab4:
         st.markdown("#### 🤝 Entrega / recibo de turno")
+        st.dataframe(ocupacion_vista, use_container_width=True, hide_index=True,
+                     column_config=config_ocupacion)
+        if not por_verificar.empty:
+            st.warning("Hay activos que requieren verificación; su detalle quedará en el resumen de entrega.")
+            st.dataframe(por_verificar[cols_revision], use_container_width=True, hide_index=True)
+        if not permisos_alerta.empty:
+            st.warning(f"{len(permisos_alerta)} registro(s) de permiso con alerta; consulte la pestaña Por verificar.")
 
         pendientes_count = 0
         try:
@@ -11603,6 +11511,22 @@ def control_turno_v13():
             elif not confirmar_turno:
                 st.error("Debe confirmar la entrega.")
             else:
+                detalle_revision = [
+                    f"- {r.modalidad} | {r.documento or 'SIN DOCUMENTO'} | "
+                    f"{r.nombres or ''} {r.apellidos or ''}: {r.motivo_revision}"
+                    for r in por_verificar.fillna("").itertuples(index=False)
+                ]
+                detalle_permisos = [
+                    f"- Permiso #{r.id} | {r.documento or 'SIN DOCUMENTO'}: {r.alerta_permiso}"
+                    for r in permisos_alerta.fillna("").itertuples(index=False)
+                ]
+                resumen_con_corte = "\n".join([
+                    resumen_turno.strip(), "", "CONCILIACIÓN OPERATIVA · " + ahora.strftime("%d/%m/%Y %H:%M:%S"),
+                    *resumen_conciliacion,
+                    f"Registros de permisos abiertos: {len(permisos_det)}; vencidos: {len(vencidos)}.",
+                    "Activos por verificar:", *(detalle_revision or ["Ninguno"]),
+                    "Permisos con alerta:", *(detalle_permisos or ["Ninguno"])
+                ]).strip()
                 with engine.begin() as conn:
                     conn.execute(
                         text("""
@@ -11635,7 +11559,7 @@ def control_turno_v13():
                             "permisos": len(permisos_det),
                             "vencidos": len(vencidos),
                             "novedades": pendientes_count,
-                            "resumen": resumen_turno.strip()
+                            "resumen": resumen_con_corte
                         }
                     )
 
@@ -11663,6 +11587,8 @@ def control_turno_v13():
 
         if not ultimas_entregas.empty:
             st.markdown("##### Últimas entregas")
+            st.caption("Las columnas de permisos abiertos y vencidos conservan el conteo de registros. "
+                       "El resumen incluye la conciliación de personas por sede y el detalle de alertas.")
             st.dataframe(
                 ultimas_entregas,
                 use_container_width=True,
@@ -11672,19 +11598,7 @@ def control_turno_v13():
     with tab5:
         st.markdown("#### 📲 Reporte operativo para WhatsApp")
 
-        modalidades_txt = []
-        if presentes.empty:
-            modalidades_txt.append("Sin personas presentes registradas")
-        else:
-            resumen_mod = (
-                presentes.groupby("modalidad")
-                .size()
-                .sort_values(ascending=False)
-            )
-            for mod, cantidad in resumen_mod.items():
-                modalidades_txt.append(
-                    f"• {mod}: {int(cantidad)} presentes"
-                )
+        modalidades_txt = ["• " + linea for linea in resumen_conciliacion]
 
         vencidos_txt = []
         if not vencidos.empty:
@@ -11731,7 +11645,12 @@ def control_turno_v13():
             f"*PRESENTES:* {len(presentes)}",
             *modalidades_txt,
             "",
-            f"*CON PERMISO:* {len(permisos_det)}",
+            f"*ACTIVOS:* {len(activos)}",
+            f"*CON PERMISO (PERSONAS):* {len(con_permiso)}",
+            f"*POR VERIFICAR:* {len(por_verificar)}",
+            f"*REGISTROS DE PERMISO ABIERTO:* {len(permisos_det)}",
+            f"*PERMISOS CON ALERTA:* {len(permisos_alerta)}",
+            *(["Consultar el detalle nominal en Turno y presencia."] if not por_verificar.empty or not permisos_alerta.empty else []),
             f"*PERMISOS VENCIDOS:* {len(vencidos)}",
             f"*INGRESOS HOY:* {ingresos_hoy}",
             f"*REINGRESOS HOY:* {reingresos_hoy}",
